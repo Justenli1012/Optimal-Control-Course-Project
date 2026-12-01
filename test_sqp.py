@@ -19,9 +19,14 @@ orbital_radius = 6871e3
 eps = 1e-3
 samples_per_step = 5
 
-position_min = np.array([0.0, 0.0])
-position_max = np.array([300.0, 300.0])
+use_workspace = False
 
+if use_workspace:
+    position_min = np.array([0.0, 0.0])
+    position_max = np.array([300.0, 300.0])
+else:
+    position_min = np.array([-np.inf, -np.inf])
+    position_max = np.array([np.inf, np.inf])   
 
 # --------------------------------------------------
 # Define unobstructed problem
@@ -75,11 +80,45 @@ if not result_free["success"]:
 # Obstacle parameters
 # --------------------------------------------------
 
-obstacle_centers = np.array([
-    X_free[N // 2, :2] + np.array([-10.0, 0.0])
+interior_centers = np.array([
+    [40, 90],
+    [120, 50],
+    [220, 60],
+    [100, 150],
+    [200, 140],
+    [40, 230],
+    [150, 240],
+    [240, 230]
 ])
 
-obstacle_radii = np.array([25.0])
+interior_radii = np.array([
+    25, 30, 30, 30,
+    30, 30, 25, 25
+])
+
+# Generate exterior obstacles
+coords = np.arange(-50, 351, 80)
+
+perimeter_centers = np.array(
+    [[-50, y] for y in coords]
+    + [[350, y] for y in coords]
+    + [[x, -50] for x in coords[1:-1]]
+    + [[x, 350] for x in coords[1:-1]]
+)
+
+perimeter_radii = np.full(
+    len(perimeter_centers), 35.0
+)
+
+obstacle_centers = np.vstack([
+    interior_centers,
+    perimeter_centers
+])
+
+obstacle_radii = np.concatenate([
+    interior_radii,
+    perimeter_radii
+])
 
 safety_margin = 5.0
 
@@ -255,17 +294,19 @@ fig, ax = plt.subplots(figsize=(9, 8))
 
 from matplotlib.patches import Rectangle
 
-workspace = Rectangle(
-    position_min,
-    position_max[0] - position_min[0],
-    position_max[1] - position_min[1],
-    fill=False,
-    edgecolor="black",
-    linewidth=2,
-    label="Workspace Boundary"
-)
+if use_workspace:
 
-ax.add_patch(workspace)
+    workspace = Rectangle(
+        position_min,
+        position_max[0] - position_min[0],
+        position_max[1] - position_min[1],
+        fill=False,
+        edgecolor="black",
+        linewidth=2,
+        label="Workspace Boundary"
+    )
+
+    ax.add_patch(workspace)
 
 ax.plot(
     X_free[:, 0],
@@ -475,31 +516,37 @@ for center, radius in zip(
 
     print("Minimum clearance:", clearance)
 
-positions = X_dense[:, :2]
+if use_workspace:
 
-lower_clearance = np.min(
-    positions - position_min
-)
+    positions = X_dense[:, :2]
 
-upper_clearance = np.min(
-    position_max - positions
-)
+    lower_clearance = np.min(
+        positions - position_min
+    )
 
-workspace_clearance = min(
-    lower_clearance,
-    upper_clearance
-)
+    upper_clearance = np.min(
+        position_max - positions
+    )
 
-print("\nWorkspace Verification")
+    workspace_clearance = min(
+        lower_clearance,
+        upper_clearance
+    )
 
-print("Minimum position:", np.min(positions, axis=0))
-print("Maximum position:", np.max(positions, axis=0))
+    print("\nWorkspace Verification")
 
-print("Workspace clearance:", workspace_clearance)
+    print("Minimum position:", np.min(positions, axis=0))
+    print("Maximum position:", np.max(positions, axis=0))
 
-print(
-    "Workspace satisfied:",
-    workspace_clearance >= -1e-6
-)
+    print("Workspace clearance:", workspace_clearance)
+
+    print(
+        "Workspace satisfied:",
+        workspace_clearance >= -1e-6
+    )
+
+else:
+    
+    print("\nNo workspace constraints applied.")
 
 plt.show()
