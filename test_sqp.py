@@ -1,57 +1,28 @@
+
 import numpy as np
-import jax.numpy as jnp
 import matplotlib.pyplot as plt
 
-from dataclasses import dataclass
+from Problem import Problem
 from SQP import SQPSolver
 
 
-@dataclass
-class DoubleIntegrator:
+x0 = np.array([0.0, 0.0, 0.0, 0.0])
+goal = np.array([100.0, 100.0, 0.0, 0.0])
 
-    nx = 2
-    nu = 1
+N = 20
+dt = 30.0
+orbital_radius = 6871e3
 
-    N = 30
-    dt = 0.1
-
-    x0 = jnp.array([0.0, 0.0])
-    x_goal = jnp.array([5.0, 0.0])
-
-    u_min = -3.0
-    u_max = 3.0
-
-    inequality = None
-    equality = None
-
-    terminal_inequality = None
-    terminal_equality = None
-
-    def dynamics(self, x, u, k):
-
-        p, v = x
-        a = u[0]
-
-        return jnp.array([
-            p + v * self.dt + 0.5 * a * self.dt**2,
-            v + a * self.dt
-        ])
-
-    def stage_cost(self, x, u, k):
-
-        return 0.1 * jnp.sum(u**2)
-
-    def terminal_cost(self, x):
-
-        error = x - self.x_goal
-
-        return 1000 * jnp.sum(error**2)
-
-
-problem = DoubleIntegrator()
+problem = Problem(
+    x0=x0,
+    goal=goal,
+    N=N,
+    dt=dt,
+    orbital_radius=orbital_radius
+)
 
 solver = SQPSolver(
-    max_iter=100,
+    max_iter=500,
     tol=1e-5,
     verbose=True
 )
@@ -61,32 +32,84 @@ result = solver.solve(problem)
 X = result["X"]
 U = result["U"]
 
-print("Final state:", X[-1])
-print("Cost:", result["cost"])
-print("Runtime:", result["runtime"])
+print("\nSQP Results")
 print("Success:", result["success"])
+print("Feasible:", result["feasible"])
 print("Message:", result["message"])
+print("Iterations:", result["iterations"])
+print("Runtime:", result["runtime"])
+print("Total Delta-V:", result["cost"])
+print("Final State:", X[-1])
+print("Goal State:", goal)
+print("Terminal Error:", result["terminal_error"])
 
-t = np.arange(problem.N + 1) * problem.dt
+# Check consistency with shared problem rollout
+print(
+    "Rollout consistency:",
+    np.allclose(X, problem.rollout(U))
+)
 
-plt.figure(figsize=(10, 8))
+# Trajectory
+plt.figure()
+plt.plot(X[:, 0], X[:, 1], "o-", label="SQP")
+plt.scatter(x0[0], x0[1], label="Start")
+plt.scatter(goal[0], goal[1], label="Goal")
 
-plt.subplot(3, 1, 1)
-plt.plot(t, X[:, 0])
-plt.axhline(5.0, linestyle="--")
-plt.ylabel("Position (m)")
+plt.xlabel("Radial Position (m)")
+plt.ylabel("Along-Track Position (m)")
+plt.title("SQP Spacecraft Trajectory")
+plt.legend()
+plt.axis("equal")
 plt.grid()
 
-plt.subplot(3, 1, 2)
-plt.plot(t, X[:, 1])
-plt.ylabel("Velocity (m/s)")
-plt.grid()
+# Control impulses
+plt.figure()
+plt.stem(
+    np.arange(N) * dt,
+    np.linalg.norm(U, axis=1)
+)
 
-plt.subplot(3, 1, 3)
-plt.step(t[:-1], U[:, 0], where="post")
-plt.ylabel("Acceleration (m/s²)")
 plt.xlabel("Time (s)")
+plt.ylabel("Delta-V (m/s)")
+plt.title("SQP Control Impulses")
 plt.grid()
 
-plt.tight_layout()
+history = result["history"]
+
+print("\nFinal convergence metrics:")
+print("Step norm:", history["step_norm"][-1])
+print("Stationarity:", history["stationarity"][-1])
+print("Constraint violation:", history["violation"][-1])
+print("Final step size:", history["alpha"][-1])
+
+plt.figure(figsize=(10, 6))
+
+plt.semilogy(
+    np.maximum(history["step_norm"], 1e-16),
+    label="Step norm"
+)
+
+plt.semilogy(
+    np.maximum(history["stationarity"], 1e-16),
+    label="Stationarity"
+)
+
+plt.semilogy(
+    np.maximum(history["violation"], 1e-16),
+    label="Constraint violation"
+)
+
+plt.axhline(
+    solver.tol,
+    linestyle="--",
+    color="red",
+    label="Tolerance"
+)
+
+plt.xlabel("SQP Iteration")
+plt.ylabel("Residual")
+plt.title("SQP Convergence History")
+plt.legend()
+plt.grid()
+
 plt.show()

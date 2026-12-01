@@ -59,12 +59,16 @@ class SQPSolver:
             l = lower,
             u = upper,
             verbose = False,
-            eps_abs = 1e-8,
-            eps_rel = 1e-8,
-            max_iter = 10000
+            eps_abs = 1e-10,
+            eps_rel = 1e-10,
+            max_iter = 10000,
+            polishing = True
         )
 
         result = qp.solve()
+
+        if result.info.status_val != 1:
+            return None, None, result.info.status
 
         return result.x, result.y, result.info.status
 
@@ -130,6 +134,9 @@ class SQPSolver:
 
         sr = s @ r
 
+        if sr <= 1e-12:
+            return H
+
         H_new = (H - np.outer(Hs, Hs) / sHs + np.outer(r, r) / sr)
 
         H_new = 0.5 * (H_new + H_new.T)
@@ -144,8 +151,6 @@ class SQPSolver:
     def solve_nlp(self, objective, z_init, inequality = None, equality = None, lb = None, ub = None):
 
         start = perf_counter()
-
-        runtime = perf_counter() - start
 
         z = np.asarray(z_init, dtype=float).copy()
         n = len(z)
@@ -204,9 +209,13 @@ class SQPSolver:
 
             d, multipliers, status = self.solve_qp(H, grad, g, G, h, E, z, lb, ub)
 
+            if d is None:
+                message = f"QP Solver Failed: {status}"
+                break
+
             lambda_g = multipliers[:len(g)]
             lambda_h = multipliers[len(g):len(g) + len(h)]
-            lambda_bounds = multipliers[len(g) + len(h)]
+            lambda_bounds = multipliers[len(g) + len(h):]
 
             grad_L = (grad + G.T @ lambda_g + E.T @ lambda_h + lambda_bounds)
 
@@ -264,6 +273,8 @@ class SQPSolver:
 
         feasible = (final_violation <= self.tol and bound_violation <= self.tol)
 
+        runtime = perf_counter() - start
+
         return {
             'z': z,
             'cost': float(objective(z)),
@@ -281,99 +292,60 @@ class SQPSolver:
         x = jnp.asarray(problem.x0)
         states = [x]
 
+        Ad = jnp.asarray(problem.Ad)
+        G = jnp.asarray(problem.G)
+
         for k in range(problem.N):
 
-            x = problem.dynamics(x, U[k], k)
+            state_after_burn = x + G @ U[k]
+
+            x = Ad @ state_after_burn
 
             states.append(x)
 
         return jnp.stack(states)
 
-    def solve(self, problem, U_init=None):
+    def solve(self, problem, U_init=None, eps=1e-3):
 
         N = problem.N
-        nu = problem.nu
+        nu = problem.G.shape[1]
+
+        goal = jnp.asarray(problem.goal)
 
         if U_init is None:
-            U_init = np.zeros((N, nu))
+            U_init = jnp.zeros((N, nu))
 
         def objective(z):
 
             U = z.reshape(N, nu)
-            X = self.rollout(problem, U)
 
-            cost = 0.0
-
-            for k in range(N):
-                cost ++ problem.stage_cost(X[k], U[k], k)
-
-            cost += problem.terminal_cost(X[-1])
+            cost = jnp.sum(jnp.sqrt(jnp.sum(U**2, axis=1) + eps**2) - eps)
 
             return cost
 
         def inequality(z):
 
-            U = z.reshape(N, nu)
-            X = self.rollout(problem, U)
-
-            constraints = []
-
-            if problem.inequality is not None:
-
-                for k in range(N):
-
-                    g = problem.inequality(X[k], U[k], k)
-
-                    constraints.append(jnp.ravel(g))
-
-            if problem.terminal_inequality is not None:
-
-                g = problem.terminal_inequality(X[-1])
-
-                constraints.append(jnp.ravel(g))
-
-            if len(constraints) == 0:
-                return jnp.zeros(0)
-
-            return jnp.concatenate(constraints)
+            # ADD OBSTACLES
+            return jnp.zeros(0)
 
         def equality(z):
-
+            
             U = z.reshape(N, nu)
+
             X = self.rollout(problem, U)
 
-            constraints = []
+            return X[-1] - goal
 
-            if problem.equality is not None:
-
-                for k in range(N):
-
-                    h = problem.equality(X[l], U[k], k)
-
-                    constraints.append(jnp.ravel(h))
-
-            if problem.terminal_equality is not None:
-
-                h = problem.terminal_inequality(X[-1])
-
-                constraints.append(jnp.ravel(h))
-
-            if len(constraints) == 0:
-                return jnp.zeros(0)
-
-            return jnp.concatenate(constraints)
-
-        lb = np.tile(np.broadcast_to(problem.u_min, (nu,)), N)
-
-        ub = np.tile(np.broadcast_to(problem.u_max, (nu,)), N)
+        lb = np.full(N * nu, -np.inf)
+        ub = np.full(N * nu, np.inf)
 
         result = self.solve_nlp(
-            objective = objective,
-            z_init = np.asarray(U_init).reshape(-1),
-            inequality = inequality,
-            equality = equality,
-            lb = lb,
-            ub = ub
+            objective=objective,
+            z_init=np.asarray(U_init).reshape(-1),
+            inequality=inequality,
+            equality=equality,
+            lb=lb,
+            ub=ub
         )
 
         U_opt = result['z'].reshape(N, nu)
@@ -383,9 +355,9 @@ class SQPSolver:
         result['X'] = X_opt
         result['U'] = U_opt
 
+        result['smoothed_cost'] = result['cost']
+        result['cost'] = float(problem.cost(U_opt))
+
+        result['terminal_error'] = np.linalg.norm(X_opt[-1] - problem.goal)
+
         return result
-    
-
-
-
-
