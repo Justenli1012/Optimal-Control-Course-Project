@@ -8,7 +8,9 @@ class Problem:
     def __init__(self, x0, goal, N, dt, orbital_radius, mu=3.986004418e14,
                  obstacle_centers=None,
                  obstacle_radii=None,
-                 safety_margin=0.0):
+                 safety_margin=0.0,
+                 position_min=None,
+                 position_max=None):
 
         self.x0 = np.asarray(x0, dtype=float)
         self.goal = np.asarray(goal, dtype=float)
@@ -50,6 +52,9 @@ class Problem:
 
         if len(self.obstacle_centers) != len(self.obstacle_radii):
             raise ValueError("Obstacle centers and radii must have the same length.")
+
+        self.position_min = np.asarray(position_min if position_min is not None else [-np.inf, -np.inf], dtype=float)
+        self.position_max = np.asarray(position_max if position_max is not None else [np.inf, np.inf], dtype=float)
 
     def rollout(self, U):
         """Simulate the spacecraft trajectory."""

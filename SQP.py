@@ -15,6 +15,7 @@ import jax
 import jax.numpy as jnp
 import scipy.sparse as sp
 import osqp
+import clarabel
 
 from scipy.linalg import expm
 from time import perf_counter
@@ -31,7 +32,8 @@ class SQPSolver:
             beta = 0.5,
             c1 = 1e-4,
             max_line_search = 25,
-            verbose = False
+            verbose = False,
+            qp_solver="clarabel"
     ):
         self.max_iter = max_iter
         self.tol = tol
@@ -40,6 +42,7 @@ class SQPSolver:
         self.c1 = c1
         self.max_line_search = max_line_search
         self.verbose = verbose
+        self.qp_solver = qp_solver
 
     def solve_qp(self, H, grad, g, G, h, E, z, lb, ub):
 
@@ -95,6 +98,133 @@ class SQPSolver:
             return None, None, result.info.status
 
         return result.x, result.y, result.info.status
+
+    def solve_qp_clarabel(self, H, grad, g, G, h, E, z, lb, ub):
+
+        n = len(z)
+        m = len(g)
+        p = len(h)
+
+        P = sp.csc_matrix(np.triu(H))
+        q = np.asarray(grad, dtype=float)
+
+        A_blocks = []
+        b_blocks = []
+        cones = []
+
+        if p > 0:
+
+            A_blocks.append(E)
+            b_blocks.append(-h)
+            cones.append(clarabel.ZeroConeT(p))
+
+        if m > 0:
+            A_blocks.append(G)
+            b_blocks.append(-g)
+            cones.append(clarabel.NonnegativeConeT(m))
+
+        upper_idx = np.where(np.isfinite(ub))[0]
+        lower_idx = np.where(np.isfinite(lb))[0]
+
+        I = np.eye(n)
+
+        if len(upper_idx) > 0:
+
+            A_blocks.append(I[upper_idx])
+
+            b_blocks.append(
+                ub[upper_idx] - z[upper_idx]
+            )
+
+            cones.append(
+                clarabel.NonnegativeConeT(len(upper_idx))
+            )
+
+        # Lower bounds: -d <= z - lb
+        if len(lower_idx) > 0:
+
+            A_blocks.append(-I[lower_idx])
+
+            b_blocks.append(
+                z[lower_idx] - lb[lower_idx]
+            )
+
+            cones.append(
+                clarabel.NonnegativeConeT(len(lower_idx))
+            )
+
+        if len(A_blocks) > 0:
+
+            A = sp.csc_matrix(np.vstack(A_blocks))
+            b = np.concatenate(b_blocks)
+
+        else:
+
+            A = sp.csc_matrix((0, n))
+            b = np.zeros(0)
+
+        # Solver settings
+        settings = clarabel.DefaultSettings()
+
+        settings.verbose = False
+        settings.max_iter = 200
+        settings.tol_gap_abs = 1e-9
+        settings.tol_gap_rel = 1e-9
+        settings.tol_feas = 1e-9
+
+        qp = clarabel.DefaultSolver(
+            P, q, A, b, cones, settings
+        )
+
+        result = qp.solve()
+
+        status = str(result.status)
+
+        if self.verbose and (status != "Solved" or result.iterations > 30):
+
+            print(
+                f"QP Status: {status} | "
+                f"Iterations: {result.iterations}"
+            )
+
+        if status != "Solved":
+
+            return None, None, status
+
+        d = np.asarray(result.x)
+        dual = np.asarray(result.z)
+
+        # Extract multipliers
+        lambda_h = dual[:p]
+        lambda_g = dual[p:p + m]
+
+        offset = p + m
+
+        lambda_bounds = np.zeros(n)
+
+        if len(upper_idx) > 0:
+
+            lambda_bounds[upper_idx] += dual[
+                offset:offset + len(upper_idx)
+            ]
+
+            offset += len(upper_idx)
+
+        if len(lower_idx) > 0:
+
+            lambda_bounds[lower_idx] -= dual[
+                offset:offset + len(lower_idx)
+            ]
+
+        # Match original OSQP multiplier format
+        multipliers = np.concatenate([
+            lambda_g,
+            lambda_h,
+            lambda_bounds
+        ])
+
+        return d, multipliers, status
+
 
     def violation(self, g, h):
 
@@ -231,7 +361,12 @@ class SQPSolver:
             G = np.asarray(jac_g(z))
             E = np.asarray(jac_h(z))
 
-            d, multipliers, status = self.solve_qp(H, grad, g, G, h, E, z, lb, ub)
+            if self.qp_solver == "clarabel":
+                d, multipliers, status = self.solve_qp_clarabel(H, grad, g, G, h, E, z, lb, ub)
+            elif self.qp_solver == "osqp":
+                d, multipliers, status = self.solve_qp(H, grad, g, G, h, E, z, lb, ub)
+            else:
+                raise ValueError("Invalid QP Solver.")  
 
             if d is None:
                 message = f"QP Solver Failed: {status}"
@@ -329,7 +464,7 @@ class SQPSolver:
 
         return jnp.stack(states)
 
-    def solve(self, problem, U_init=None, eps=1e-3, samples_per_step=10):
+    def solve(self, problem, U_init=None, eps=1e-3, samples_per_step=5):
 
         N = problem.N
         nu = problem.G.shape[1]
@@ -359,9 +494,6 @@ class SQPSolver:
 
         def inequality(z):
 
-            if len(problem.obstacle_centers) == 0:
-                return jnp.zeros(0)
-
             U = z.reshape(N, nu)
             X = self.rollout(problem, U)
 
@@ -374,6 +506,7 @@ class SQPSolver:
                 X[-1:]
             ], axis=0)
 
+            positions = X_dense[:, :2]
 
             constraints = []
 
@@ -389,18 +522,55 @@ class SQPSolver:
 
                 constraints.append(g)
 
+            for i in range(2):
+
+                buffer = 0.05
+
+                lower = problem.position_min[i] + buffer
+                upper = problem.position_max[i] - buffer
+
+                if np.isfinite(lower) and np.isfinite(upper):
+                    scale = max(upper - lower, 1.0)
+                else:
+                    scale = 1.0
+
+                if np.isfinite(lower):
+                    g_lower = (lower - positions[:, i]) / scale
+                    constraints.append(g_lower)
+
+                if np.isfinite(upper):
+                    g_upper = (positions[:, i] - upper) / scale
+                    constraints.append(g_upper)
+
             if len(constraints) == 0:
                 return jnp.zeros(0)
 
             return jnp.concatenate(constraints)
         
+        position_scale = max(
+            np.linalg.norm(problem.goal[:2] - problem.x0[:2]),
+            1.0
+        )
+
+        velocity_scale = max(
+            position_scale / (N * problem.dt),
+            1e-3
+        )
+
+        state_scale = jnp.array([
+            position_scale,
+            position_scale,
+            velocity_scale,
+            velocity_scale
+        ])
+
         def equality(z):
-            
+
             U = z.reshape(N, nu)
 
             X = self.rollout(problem, U)
 
-            return X[-1] - goal
+            return (X[-1] - goal) / state_scale
 
         lb = np.full(N * nu, -np.inf)
         ub = np.full(N * nu, np.inf)

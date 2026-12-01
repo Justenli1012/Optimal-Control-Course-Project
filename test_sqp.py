@@ -1,4 +1,3 @@
-
 import numpy as np
 import matplotlib.pyplot as plt
 
@@ -10,33 +9,22 @@ from SQP import SQPSolver
 # Problem parameters
 # --------------------------------------------------
 
-x0 = np.array([0.0, 0.0, 0.0, 0.0])
-goal = np.array([100.0, 100.0, 0.0, 0.0])
+x0 = np.array([10.0, 10.0, 0.0, 0.0])
+goal = np.array([290.0, 290.0, 0.0, 0.0])
 
-N = 20
-dt = 30.0
+N = 30
+dt = 40.0
 orbital_radius = 6871e3
 
 eps = 1e-3
+samples_per_step = 5
+
+position_min = np.array([0.0, 0.0])
+position_max = np.array([300.0, 300.0])
 
 
 # --------------------------------------------------
-# Obstacle parameters
-# --------------------------------------------------
-
-obstacle_centers = np.array([
-    [35.0, 60.0]
-])
-
-obstacle_radii = np.array([
-    100.0
-])
-
-safety_margin = 5.0
-
-
-# --------------------------------------------------
-# Define problems
+# Define unobstructed problem
 # --------------------------------------------------
 
 problem_free = Problem(
@@ -44,18 +32,9 @@ problem_free = Problem(
     goal=goal,
     N=N,
     dt=dt,
-    orbital_radius=orbital_radius
-)
-
-problem_obs = Problem(
-    x0=x0,
-    goal=goal,
-    N=N,
-    dt=dt,
     orbital_radius=orbital_radius,
-    obstacle_centers=obstacle_centers,
-    obstacle_radii=obstacle_radii,
-    safety_margin=safety_margin
+    position_min=position_min,
+    position_max=position_max
 )
 
 
@@ -66,7 +45,8 @@ problem_obs = Problem(
 solver = SQPSolver(
     max_iter=500,
     tol=1e-5,
-    verbose=True
+    verbose=True,
+    qp_solver="clarabel"
 )
 
 
@@ -78,11 +58,51 @@ print("\nSolving unobstructed problem...")
 
 result_free = solver.solve(
     problem_free,
-    eps=eps
+    eps=eps,
+    samples_per_step=samples_per_step
 )
 
 X_free = result_free["X"]
 U_free = result_free["U"]
+
+if not result_free["success"]:
+    raise RuntimeError(
+        "Baseline solver failed: " + result_free["message"]
+    )
+
+
+# --------------------------------------------------
+# Obstacle parameters
+# --------------------------------------------------
+
+obstacle_centers = np.array([
+    X_free[N // 2, :2] + np.array([-10.0, 0.0])
+])
+
+obstacle_radii = np.array([25.0])
+
+safety_margin = 5.0
+
+print("\nObstacle Centers:")
+print(obstacle_centers)
+
+
+# --------------------------------------------------
+# Define obstacle avoidance problem
+# --------------------------------------------------
+
+problem_obs = Problem(
+    x0=x0,
+    goal=goal,
+    N=N,
+    dt=dt,
+    orbital_radius=orbital_radius,
+    obstacle_centers=obstacle_centers,
+    obstacle_radii=obstacle_radii,
+    safety_margin=safety_margin,
+    position_min=position_min,
+    position_max=position_max
+)
 
 
 # --------------------------------------------------
@@ -91,19 +111,21 @@ U_free = result_free["U"]
 
 print("\nSolving obstacle avoidance problem...")
 
-# Warm start using unobstructed solution
 U_init = U_free.copy()
 
 result = solver.solve(
     problem_obs,
     U_init=U_init,
     eps=eps,
-    samples_per_step=10
+    samples_per_step=samples_per_step
 )
 
 X = result["X"]
 U = result["U"]
 
+if not result["success"]:
+    print("\nWARNING: Obstacle solver did not converge.")
+    print(result["message"])
 
 # --------------------------------------------------
 # Print results
@@ -230,6 +252,20 @@ if history["alpha"]:
 # --------------------------------------------------
 
 fig, ax = plt.subplots(figsize=(9, 8))
+
+from matplotlib.patches import Rectangle
+
+workspace = Rectangle(
+    position_min,
+    position_max[0] - position_min[0],
+    position_max[1] - position_min[1],
+    fill=False,
+    edgecolor="black",
+    linewidth=2,
+    label="Workspace Boundary"
+)
+
+ax.add_patch(workspace)
 
 ax.plot(
     X_free[:, 0],
@@ -398,7 +434,7 @@ from scipy.linalg import expm
 
 X_dense = []
 
-samples_per_step = 30
+samples_per_step = 5
 
 for k in range(N):
 
@@ -438,5 +474,32 @@ for center, radius in zip(
     )
 
     print("Minimum clearance:", clearance)
+
+positions = X_dense[:, :2]
+
+lower_clearance = np.min(
+    positions - position_min
+)
+
+upper_clearance = np.min(
+    position_max - positions
+)
+
+workspace_clearance = min(
+    lower_clearance,
+    upper_clearance
+)
+
+print("\nWorkspace Verification")
+
+print("Minimum position:", np.min(positions, axis=0))
+print("Maximum position:", np.max(positions, axis=0))
+
+print("Workspace clearance:", workspace_clearance)
+
+print(
+    "Workspace satisfied:",
+    workspace_clearance >= -1e-6
+)
 
 plt.show()
