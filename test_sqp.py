@@ -6,6 +6,10 @@ from Problem import Problem
 from SQP import SQPSolver
 
 
+# --------------------------------------------------
+# Problem parameters
+# --------------------------------------------------
+
 x0 = np.array([0.0, 0.0, 0.0, 0.0])
 goal = np.array([100.0, 100.0, 0.0, 0.0])
 
@@ -13,7 +17,29 @@ N = 20
 dt = 30.0
 orbital_radius = 6871e3
 
-problem = Problem(
+eps = 1e-3
+
+
+# --------------------------------------------------
+# Obstacle parameters
+# --------------------------------------------------
+
+obstacle_centers = np.array([
+    [35.0, 60.0]
+])
+
+obstacle_radii = np.array([
+    100.0
+])
+
+safety_margin = 5.0
+
+
+# --------------------------------------------------
+# Define problems
+# --------------------------------------------------
+
+problem_free = Problem(
     x0=x0,
     goal=goal,
     N=N,
@@ -21,72 +47,303 @@ problem = Problem(
     orbital_radius=orbital_radius
 )
 
+problem_obs = Problem(
+    x0=x0,
+    goal=goal,
+    N=N,
+    dt=dt,
+    orbital_radius=orbital_radius,
+    obstacle_centers=obstacle_centers,
+    obstacle_radii=obstacle_radii,
+    safety_margin=safety_margin
+)
+
+
+# --------------------------------------------------
+# Initialize SQP solver
+# --------------------------------------------------
+
 solver = SQPSolver(
     max_iter=500,
     tol=1e-5,
     verbose=True
 )
 
-result = solver.solve(problem)
+
+# --------------------------------------------------
+# Solve without obstacles
+# --------------------------------------------------
+
+print("\nSolving unobstructed problem...")
+
+result_free = solver.solve(
+    problem_free,
+    eps=eps
+)
+
+X_free = result_free["X"]
+U_free = result_free["U"]
+
+
+# --------------------------------------------------
+# Solve with obstacles
+# --------------------------------------------------
+
+print("\nSolving obstacle avoidance problem...")
+
+# Warm start using unobstructed solution
+U_init = U_free.copy()
+
+result = solver.solve(
+    problem_obs,
+    U_init=U_init,
+    eps=eps,
+    samples_per_step=10
+)
 
 X = result["X"]
 U = result["U"]
 
-print("\nSQP Results")
-print("Success:", result["success"])
-print("Feasible:", result["feasible"])
-print("Message:", result["message"])
-print("Iterations:", result["iterations"])
-print("Runtime:", result["runtime"])
-print("Total Delta-V:", result["cost"])
-print("Final State:", X[-1])
-print("Goal State:", goal)
-print("Terminal Error:", result["terminal_error"])
 
-# Check consistency with shared problem rollout
-print(
-    "Rollout consistency:",
-    np.allclose(X, problem.rollout(U))
+# --------------------------------------------------
+# Print results
+# --------------------------------------------------
+
+def print_results(name, result, problem):
+
+    print(f"\n--- {name} ---")
+
+    print("Success:", result["success"])
+    print("Feasible:", result["feasible"])
+    print("Message:", result["message"])
+    print("Iterations:", result["iterations"])
+    print("Runtime:", result["runtime"])
+    print("Total Delta-V:", result["cost"])
+    print("Final State:", result["X"][-1])
+    print("Goal State:", problem.goal)
+    print("Terminal Error:", result["terminal_error"])
+
+    print(
+        "Rollout Consistency:",
+        np.allclose(
+            result["X"],
+            problem.rollout(result["U"])
+        )
+    )
+
+
+print_results(
+    "Unobstructed SQP",
+    result_free,
+    problem_free
 )
 
-# Trajectory
-plt.figure()
-plt.plot(X[:, 0], X[:, 1], "o-", label="SQP")
-plt.scatter(x0[0], x0[1], label="Start")
-plt.scatter(goal[0], goal[1], label="Goal")
+print_results(
+    "Obstacle Avoidance SQP",
+    result,
+    problem_obs
+)
 
-plt.xlabel("Radial Position (m)")
-plt.ylabel("Along-Track Position (m)")
-plt.title("SQP Spacecraft Trajectory")
-plt.legend()
-plt.axis("equal")
-plt.grid()
 
-# Control impulses
-plt.figure()
+# --------------------------------------------------
+# Delta-v comparison
+# --------------------------------------------------
+
+delta_v_free = result_free["cost"]
+delta_v_obs = result["cost"]
+
+print("\n--- Delta-V Comparison ---")
+
+print("Without Obstacles:", delta_v_free)
+print("With Obstacles:", delta_v_obs)
+print("Additional Delta-V:", delta_v_obs - delta_v_free)
+
+if delta_v_free > 0:
+
+    percent_increase = (
+        (delta_v_obs - delta_v_free)
+        / delta_v_free * 100
+    )
+
+    print("Percent Increase:", percent_increase)
+
+
+# --------------------------------------------------
+# Obstacle clearance verification
+# --------------------------------------------------
+
+print("\n--- Obstacle Clearance ---")
+
+for i, (center, radius) in enumerate(zip(
+    obstacle_centers,
+    obstacle_radii
+)):
+
+    distances_free = np.linalg.norm(
+        X_free[:, :2] - center,
+        axis=1
+    )
+
+    distances = np.linalg.norm(
+        X[:, :2] - center,
+        axis=1
+    )
+
+    clearance_free = (
+        np.min(distances_free)
+        - radius
+        - safety_margin
+    )
+
+    clearance = (
+        np.min(distances)
+        - radius
+        - safety_margin
+    )
+
+    print(f"\nObstacle {i + 1}")
+
+    print("Baseline Clearance:", clearance_free)
+    print("Optimized Clearance:", clearance)
+    print("Constraint Satisfied:", clearance >= -1e-6)
+
+
+# --------------------------------------------------
+# Convergence metrics
+# --------------------------------------------------
+
+history = result["history"]
+
+print("\n--- Final Convergence Metrics ---")
+
+for key in ["step_norm", "stationarity", "violation"]:
+
+    if history[key]:
+        print(f"{key}: {history[key][-1]}")
+
+if history["alpha"]:
+    print("Last Step Size:", history["alpha"][-1])
+
+
+# --------------------------------------------------
+# Plot 1: Spacecraft trajectory
+# --------------------------------------------------
+
+fig, ax = plt.subplots(figsize=(9, 8))
+
+ax.plot(
+    X_free[:, 0],
+    X_free[:, 1],
+    "--",
+    color="gray",
+    label="Without Obstacles"
+)
+
+ax.plot(
+    X[:, 0],
+    X[:, 1],
+    "o-",
+    color="blue",
+    label="With Obstacles"
+)
+
+ax.scatter(
+    x0[0],
+    x0[1],
+    color="green",
+    s=80,
+    label="Start",
+    zorder=5
+)
+
+ax.scatter(
+    goal[0],
+    goal[1],
+    color="red",
+    s=80,
+    label="Goal",
+    zorder=5
+)
+
+# Draw obstacles
+for i, (center, radius) in enumerate(zip(
+    obstacle_centers,
+    obstacle_radii
+)):
+
+    obstacle = plt.Circle(
+        center,
+        radius,
+        color="red",
+        alpha=0.3,
+        label="Obstacle" if i == 0 else None
+    )
+
+    safety_boundary = plt.Circle(
+        center,
+        radius + safety_margin,
+        color="red",
+        fill=False,
+        linestyle="--",
+        label="Safety Boundary" if i == 0 else None
+    )
+
+    ax.add_patch(obstacle)
+    ax.add_patch(safety_boundary)
+
+ax.set_xlabel("Radial Position (m)")
+ax.set_ylabel("Along-Track Position (m)")
+ax.set_title("SQP Spacecraft Obstacle Avoidance")
+ax.set_aspect("equal")
+ax.legend()
+ax.grid()
+
+plt.tight_layout()
+
+
+# --------------------------------------------------
+# Plot 2: Delta-v impulses
+# --------------------------------------------------
+
+t = np.arange(N) * dt
+
+plt.figure(figsize=(10, 5))
+
 plt.stem(
-    np.arange(N) * dt,
-    np.linalg.norm(U, axis=1)
+    t,
+    np.linalg.norm(U_free, axis=1),
+    linefmt="gray",
+    markerfmt="o",
+    basefmt=" ",
+    label="Without Obstacles"
+)
+
+plt.stem(
+    t,
+    np.linalg.norm(U, axis=1),
+    linefmt="b-",
+    markerfmt="bo",
+    basefmt=" ",
+    label="With Obstacles"
 )
 
 plt.xlabel("Time (s)")
 plt.ylabel("Delta-V (m/s)")
 plt.title("SQP Control Impulses")
+plt.legend()
 plt.grid()
+plt.tight_layout()
 
-history = result["history"]
 
-print("\nFinal convergence metrics:")
-print("Step norm:", history["step_norm"][-1])
-print("Stationarity:", history["stationarity"][-1])
-print("Constraint violation:", history["violation"][-1])
-print("Final step size:", history["alpha"][-1])
+# --------------------------------------------------
+# Plot 3: Convergence history
+# --------------------------------------------------
 
 plt.figure(figsize=(10, 6))
 
 plt.semilogy(
     np.maximum(history["step_norm"], 1e-16),
-    label="Step norm"
+    label="Step Norm"
 )
 
 plt.semilogy(
@@ -96,7 +353,7 @@ plt.semilogy(
 
 plt.semilogy(
     np.maximum(history["violation"], 1e-16),
-    label="Constraint violation"
+    label="Constraint Violation"
 )
 
 plt.axhline(
@@ -111,5 +368,75 @@ plt.ylabel("Residual")
 plt.title("SQP Convergence History")
 plt.legend()
 plt.grid()
+plt.tight_layout()
+
+
+# --------------------------------------------------
+# Plot 4: Objective convergence
+# --------------------------------------------------
+
+plt.figure(figsize=(10, 5))
+
+plt.plot(
+    result_free["history"]["cost"],
+    label="Without Obstacles"
+)
+
+plt.plot(
+    history["cost"],
+    label="With Obstacles"
+)
+
+plt.xlabel("SQP Iteration")
+plt.ylabel("Smoothed Objective")
+plt.title("SQP Objective Convergence")
+plt.legend()
+plt.grid()
+plt.tight_layout()
+
+from scipy.linalg import expm
+
+X_dense = []
+
+samples_per_step = 30
+
+for k in range(N):
+
+    state_after_burn = X[k] + problem_obs.G @ U[k]
+
+    for tau in np.linspace(
+        0, dt, samples_per_step, endpoint=False
+    ):
+
+        x_dense = (
+            expm(problem_obs.Ac * tau)
+            @ state_after_burn
+        )
+
+        X_dense.append(x_dense)
+
+X_dense.append(X[-1])
+
+X_dense = np.asarray(X_dense)
+
+print("\nDense Trajectory Clearance")
+
+for center, radius in zip(
+    obstacle_centers,
+    obstacle_radii
+):
+
+    distances = np.linalg.norm(
+        X_dense[:, :2] - center,
+        axis=1
+    )
+
+    clearance = (
+        np.min(distances)
+        - radius
+        - safety_margin
+    )
+
+    print("Minimum clearance:", clearance)
 
 plt.show()

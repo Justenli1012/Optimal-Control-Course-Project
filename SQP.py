@@ -16,6 +16,7 @@ import jax.numpy as jnp
 import scipy.sparse as sp
 import osqp
 
+from scipy.linalg import expm
 from time import perf_counter
 
 jax.config.update("jax_enable_x64", True)
@@ -59,13 +60,36 @@ class SQPSolver:
             l = lower,
             u = upper,
             verbose = False,
-            eps_abs = 1e-10,
-            eps_rel = 1e-10,
-            max_iter = 10000,
-            polishing = True
+            eps_abs = 1e-7,
+            eps_rel = 1e-7,
+            max_iter = 100000,
+            polishing = True,
+            adaptive_rho = True
         )
 
         result = qp.solve()
+
+        if self.verbose and (result.info.status_val != 1 or result.info.iter > 10000):
+            print(
+                f"QP Status: {result.info.status} | "
+                f"Iterations: {result.info.iter} | "
+                f"Primal: {result.info.prim_res:.3e} | "
+                f"Dual: {result.info.dual_res:.3e}"
+            )
+
+        status = result.info.status_val
+
+        if status == 2:
+            if (result.info.prim_res <= 1e-6 and result.info.dual_res <= 1e-6):
+                return result.x, result.y, result.info.status
+            if status != 1:
+               print("\nQP Failure Diagnostics")
+               print("Status:", result.info.status)
+               print("Iterations:", result.info.iter)
+               print("Primal residual:", result.info.prim_res)
+               print("Dual residual:", result.info.dual_res)
+               
+               return None, None, result.info.status 
 
         if result.info.status_val != 1:
             return None, None, result.info.status
@@ -305,7 +329,7 @@ class SQPSolver:
 
         return jnp.stack(states)
 
-    def solve(self, problem, U_init=None, eps=1e-3):
+    def solve(self, problem, U_init=None, eps=1e-3, samples_per_step=10):
 
         N = problem.N
         nu = problem.G.shape[1]
@@ -323,11 +347,53 @@ class SQPSolver:
 
             return cost
 
+        sample_times = np.linspace(0, problem.dt, samples_per_step, endpoint=False)
+
+        A_samples = jnp.asarray(np.stack([
+            expm(problem.Ac * tau)
+            for tau in sample_times])
+            )
+
+        G = jnp.asarray(problem.G)
+
+
         def inequality(z):
 
-            # ADD OBSTACLES
-            return jnp.zeros(0)
+            if len(problem.obstacle_centers) == 0:
+                return jnp.zeros(0)
 
+            U = z.reshape(N, nu)
+            X = self.rollout(problem, U)
+
+            X_burn = X[:-1] + U @ G.T
+
+            X_samples = jnp.einsum("sij,kj->ksi", A_samples, X_burn)
+
+            X_dense = jnp.concatenate([
+                X_samples.reshape(-1, X.shape[1]),
+                X[-1:]
+            ], axis=0)
+
+
+            constraints = []
+
+            for center, radius in zip(problem.obstacle_centers, problem.obstacle_radii):
+
+                center = jnp.asarray(center)
+
+                distance_squared = jnp.sum((X_dense[:, :2] - center)**2, axis=1)
+
+                effective_radius = radius + problem.safety_margin
+
+                g = 1.0 - distance_squared / (effective_radius**2)
+
+                constraints.append(g)
+
+            if len(constraints) == 0:
+                return jnp.zeros(0)
+
+            return jnp.concatenate(constraints)
+        
         def equality(z):
             
             U = z.reshape(N, nu)

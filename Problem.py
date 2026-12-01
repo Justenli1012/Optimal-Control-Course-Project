@@ -5,7 +5,10 @@ from scipy.linalg import expm
 
 class Problem:
 
-    def __init__(self, x0, goal, N, dt, orbital_radius, mu=3.986004418e14):
+    def __init__(self, x0, goal, N, dt, orbital_radius, mu=3.986004418e14,
+                 obstacle_centers=None,
+                 obstacle_radii=None,
+                 safety_margin=0.0):
 
         self.x0 = np.asarray(x0, dtype=float)
         self.goal = np.asarray(goal, dtype=float)
@@ -40,6 +43,13 @@ class Problem:
             [1, 0],
             [0, 1]
         ])
+
+        self.obstacle_centers = np.asarray(obstacle_centers if obstacle_centers is not None else [], dtype=float).reshape(-1,2)
+        self.obstacle_radii = np.asarray(obstacle_radii if obstacle_radii is not None else [], dtype=float).reshape(-1)
+        self.safety_margin = safety_margin
+
+        if len(self.obstacle_centers) != len(self.obstacle_radii):
+            raise ValueError("Obstacle centers and radii must have the same length.")
 
     def rollout(self, U):
         """Simulate the spacecraft trajectory."""
