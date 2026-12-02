@@ -1,3 +1,4 @@
+
 #Justen Part
 # Take in nonconvex problem: approximate nonconvex constraints, repeatedely solve convex optimization problem using cvxpy+clarabel
 
@@ -8,33 +9,34 @@
 # Repeat until convergence
 
 
-# CVXPY - inputs: objective function, dynamics, constraints, variables 
-# CLARABEL - solves the SCP formualted by cvxpy
+# CVXPY - inputs: objective function, dynamics, constraints, variables
+# CLARABEL - solves the convex problem formulated by cvxpy
 
-# own algo: repeatedeltly updates trajectory and calls cvxpy+clarabel
+# own algo: repeatedly updates trajectory and calls cvxpy+clarabel
 
-# Clohessy-Wiltshire (CW) dynamics: 
-# x_k+1 = A * x_k + B * u_k
+# Clohessy-Wiltshire (CW) dynamics:
+# x_k+1 = Ad * (x_k + G * delta_v_k)
 
 # Ad: discrete spacecraft dynamics
-# Bd: discete Control input matrix
-# x_0, x_goal, N (timesteps), u_max 
-# obstacle center [3x1 vector], obstacle radius = r
-# reference trajectory: 6 x (N+1): current SCP trajectory estimate
+# G: impulsive control input matrix
+# x_0, x_goal, N (timesteps), u_max, v_max, max_range
+# obstacle center [2x1 vector], obstacle axes = [a, b]
+# reference trajectory: (N+1) x 4: current SCP trajectory estimate
 # trust region radius (scalar): max change from reference trajectory
 
-# x_k = [x y z vx vy vz ].T
-# u_k = [ux uy uz].T
+# x_k = [x y vx vy].T
+# u_k = [delta_vx delta_vy].T
 
 import time
 import numpy as np
 import cvxpy as cp
 
-from problem_definition import Result
+from Problem import Result
+
 
 # An impulse changes velocity, but not position.
-G = np.zeros((6, 3))
-G[3:6, :] = np.eye(3)
+G = np.zeros((4, 2))
+G[2:4, :] = np.eye(2)
 
 
 def rollout(problem, controls):
@@ -42,7 +44,7 @@ def rollout(problem, controls):
     Simulate the spacecraft using discrete CWH dynamics.
     """
 
-    X = np.zeros((problem.N + 1, 6))
+    X = np.zeros((problem.N + 1, 4))
     X[0] = problem.x0
 
     for k in range(problem.N):
@@ -50,10 +52,10 @@ def rollout(problem, controls):
         x_current_state = X[k]
         delta_v = controls[k]
 
-        #x_k+1 = A* (x_k + G*delta_v)
-        # Apply the impulse at the start of the interval: 
-        x_next_state = problem.Ad @ ( x_current_state + G @ delta_v )
-        X[k + 1] = next_state
+        #x_k+1 = A * (x_k + G*delta_v)
+        # Apply the impulse at the start of the interval:
+        x_next_state = problem.Ad @ (x_current_state + G @ delta_v)
+        X[k + 1] = x_next_state
 
     return X
 
@@ -66,14 +68,22 @@ def initialize_reference(problem):
 
     N = problem.N
 
-    X = cp.Variable((N + 1, 6))
-    U = cp.Variable((N, 3))
+    X = cp.Variable((N + 1, 4))
+    U = cp.Variable((N, 2))
 
     constraints = []
 
     # Initial and final states
     constraints.append(X[0] == problem.x0)
-    constraints.append(X[N] == problem.goal)
+
+    # Terminal position and velocity tolerances
+    constraints.append(
+        cp.norm(X[N, :2] - problem.goal[:2], 2) <= problem.epsilon_p
+    )
+
+    constraints.append(
+        cp.norm(X[N, 2:4] - problem.goal[2:4], 2) <= problem.epsilon_v
+    )
 
     # Spacecraft dynamics and impulse limits
     for k in range(N):
@@ -82,6 +92,30 @@ def initialize_reference(problem):
 
         constraints.append(X[k + 1] == next_state)
         constraints.append(cp.norm(U[k], 2) <= problem.u_max)
+
+        # Maximum spacecraft velocity
+        constraints.append(
+            cp.norm(X[k, 2:4], 2) <= problem.v_max
+        )
+
+        # Maximum velocity immediately after impulse
+        constraints.append(
+            cp.norm(X[k, 2:4] + U[k], 2) <= problem.v_max
+        )
+
+    # Maximum final velocity
+    constraints.append(
+        cp.norm(X[N, 2:4], 2) <= problem.v_max
+    )
+
+    # Maximum distance from goal position
+    for k in range(N + 1):
+
+        distance_to_goal = X[k, :2] - problem.goal[:2]
+
+        constraints.append(
+            cp.norm(distance_to_goal, 2) <= problem.max_range
+        )
 
     # Find a reasonable starting control sequence
     cost = cp.sum_squares(U)
@@ -123,19 +157,21 @@ def evaluate_trajectory(problem, controls, penalty):
 
         for k in range(problem.N + 1):
 
-            position = X[k, :3]
+            position = X[k, :2]
 
-            distance = np.linalg.norm(
-                position - obstacle.center
-            )
+            # Position relative to the center of the ellipse
+            relative_position = position - obstacle.center
 
-            violation = max(
-                0.0,
-                obstacle.radius - distance
-            )
+            # Normalize using the ellipse axes
+            normalized_position = relative_position / obstacle.axes
+
+            distance = np.linalg.norm(normalized_position)
+
+            # Violation occurs when normalized distance is less than 1
+            violation = max(0.0, 1.0 - distance)
 
             total_violation += violation
-            max_violation = max(max_violation, violation)
+            max_violation = max(max_violation, violation) #find max violation
 
     # Merit function for accepting/rejecting SCP steps
     merit = fuel_cost + penalty * total_violation
@@ -151,14 +187,22 @@ def build_subproblem(problem, X_ref, trust_radius, penalty):
     N = problem.N
 
     # Decision variables
-    X = cp.Variable((N + 1, 6))
-    U = cp.Variable((N, 3))
+    X = cp.Variable((N + 1, 4))
+    U = cp.Variable((N, 2))
 
     constraints = []
 
     # Initial and final state constraints
     constraints.append(X[0] == problem.x0)
-    constraints.append(X[N] == problem.goal)
+
+    # Terminal position and velocity tolerances
+    constraints.append(
+        cp.norm(X[N, :2] - problem.goal[:2], 2) <= problem.epsilon_p
+    )
+
+    constraints.append(
+        cp.norm(X[N, 2:4] - problem.goal[2:4], 2) <= problem.epsilon_v
+    )
 
     # Dynamics and maximum impulse constraints
     for k in range(N):
@@ -168,10 +212,34 @@ def build_subproblem(problem, X_ref, trust_radius, penalty):
         constraints.append(X[k + 1] == next_state)
         constraints.append(cp.norm(U[k], 2) <= problem.u_max)
 
+        # Maximum spacecraft velocity
+        constraints.append(
+            cp.norm(X[k, 2:4], 2) <= problem.v_max
+        )
+
+        # Maximum velocity immediately after impulse
+        constraints.append(
+            cp.norm(X[k, 2:4] + U[k], 2) <= problem.v_max
+        )
+
+    # Maximum final velocity
+    constraints.append(
+        cp.norm(X[N, 2:4], 2) <= problem.v_max
+    )
+
+    # Maximum distance from goal position
+    for k in range(N + 1):
+
+        distance_to_goal = X[k, :2] - problem.goal[:2]
+
+        constraints.append(
+            cp.norm(distance_to_goal, 2) <= problem.max_range
+        )
+
     # Trust region: restrict changes from reference positions
     for k in range(N + 1):
 
-        position_change = X[k, :3] - X_ref[k, :3]
+        position_change = X[k, :2] - X_ref[k, :2]
 
         constraints.append(
             cp.norm(position_change, 2) <= trust_radius
@@ -200,27 +268,39 @@ def build_subproblem(problem, X_ref, trust_radius, penalty):
 
             for k in range(N + 1):
 
-                reference_position = X_ref[k, :3]
+                reference_position = X_ref[k, :2]
                 obstacle_center = obstacle.center
 
                 # Direction from obstacle to reference point
                 direction = reference_position - obstacle_center
-                distance = np.linalg.norm(direction)
 
+                # Normalize using elliptical obstacle axes
+                normalized_direction = direction / obstacle.axes
+                distance = np.linalg.norm(normalized_direction)
+
+                # Gradient of the elliptical distance function
                 if distance > 1e-9:
-                    normal = direction / distance
+
+                    normal = direction / (
+                        obstacle.axes**2 * distance
+                    )
+
                 else:
-                    normal = np.array([1.0, 0.0, 0.0])
+
+                    normal = np.array([
+                        1.0 / obstacle.axes[0],
+                        0.0
+                    ])
 
                 # Linearized obstacle avoidance constraint
-                new_position = X[k, :3]
+                new_position = X[k, :2]
 
-                clearance = normal @ (
-                    new_position - obstacle_center
+                linearized_distance = distance + normal @ (
+                    new_position - reference_position
                 )
 
                 constraints.append(
-                    clearance + slack[j, k] >= obstacle.radius
+                    linearized_distance + slack[j, k] >= 1.0
                 )
 
         # Penalize obstacle violations
@@ -280,18 +360,38 @@ def solve(
             optimization.solve(solver=cp.CLARABEL)
 
         except cp.error.SolverError:
-            status = "solver_failed"
-            break
+            # Reduce trust region and try again
+            trust_radius = trust_radius * 0.5
+
+            if trust_radius < 1e-5:
+                status = "solver_failed"
+                break
+
+            continue
 
         if optimization.status not in (
             cp.OPTIMAL,
             cp.OPTIMAL_INACCURATE
         ):
+            # Reduce trust region and try again
+            trust_radius = trust_radius * 0.5
+
+            if trust_radius < 1e-5:
+                status = "solver_failed"
+                break
+
+            continue
+
+        if U.value is None:
             status = "solver_failed"
             break
 
         # Extract the optimized control sequence
         U_new = np.array(U.value, copy=True)
+
+        if not np.all(np.isfinite(U_new)):
+            status = "invalid_solution"
+            break
 
         # Step 4: Evaluate the original problem
         X_new = rollout(problem, U_new)
@@ -320,7 +420,7 @@ def solve(
         else:
 
             # Measure how much the trajectory changed
-            position_changes = X_new[:, :3] - X_ref[:, :3]
+            position_changes = X_new[:, :2] - X_ref[:, :2]
 
             step_size = np.max(
                 np.linalg.norm(position_changes, axis=1)
