@@ -100,21 +100,18 @@ class Problem:
 
 
     def rollout(self, U):
-        """Simulate the spacecraft trajectory."""
+        """Simulate the spacecraft trajectory.
+        Given a sequence of control impulses, it calculates the spacecraft's position and velocity at every timestep."""
 
         X = np.zeros((self.N + 1, 4))
         X[0] = self.x0
 
         for k in range(self.N):
 
-            # Apply delta-v impulse
-            state_after_burn = X[k] + self.G @ U[k]
-
-            # Propagate spacecraft motion
-            X[k + 1] = self.Ad @ state_after_burn
+            # Apply delta-v impulse and propogate motion forward
+            X[k+1] = self.Ad @ ( X[k] + self.G @ U[k])
 
         return X
-
 
     def cost(self, U):
         """Calculate total delta-v expenditure."""
@@ -125,7 +122,6 @@ class Problem:
             total_delta_v += np.linalg.norm(U[k])
 
         return total_delta_v
-
 
     def obstacle_violation(self, X):
         """Calculate violations of the elliptical keep-out zones."""
@@ -139,10 +135,10 @@ class Problem:
 
                 position = X[k, :2]
 
+                # d = Sqrt( (px - cx) / a^2 ) + (py - cy) / b^2 ) )
                 # Normalize position using the ellipse axes
                 relative_position = position - obstacle.center
                 normalized_position = relative_position / obstacle.axes
-
                 distance = np.linalg.norm(normalized_position)
 
                 # A normalized distance below 1 is inside the ellipse
@@ -151,6 +147,8 @@ class Problem:
                 total_violation += violation
                 max_violation = max(max_violation, violation)
 
+        #total violation along entire trajectory
+        #max_violation to see if there are any points in trajectory that is inside boundary
         return total_violation, max_violation
 
 
