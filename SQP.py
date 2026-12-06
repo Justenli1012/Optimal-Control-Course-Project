@@ -464,7 +464,7 @@ class SQPSolver:
 
         return jnp.stack(states)
 
-    def solve(self, problem, U_init=None, eps=1e-3, samples_per_step=5):
+    def solve(self, problem, U_init=None, eps=1e-3):
 
         N = problem.N
         nu = problem.G.shape[1]
@@ -472,7 +472,17 @@ class SQPSolver:
         goal = jnp.asarray(problem.goal)
 
         if U_init is None:
-            U_init = jnp.zeros((N, nu))
+
+            A = problem.Ad
+            B = problem.Ad @ problem.G
+
+            C = np.hstack([
+                np.linalg.matrix_power(A, N - 1 - k) @ B for k in range(N)
+            ])
+
+            target = (problem.goal - np.linalg.matrix_power(A,N) @ problem.x0)
+
+            U_init = np.linalg.lstsq(C, target, rcond=None)[0].reshape(N, nu)
 
         def objective(z):
 
@@ -482,15 +492,16 @@ class SQPSolver:
 
             return cost
 
+        samples_per_step = 5
+
         sample_times = np.linspace(0, problem.dt, samples_per_step, endpoint=False)
 
         A_samples = jnp.asarray(np.stack([
             expm(problem.Ac * tau)
-            for tau in sample_times])
-            )
+            for tau in sample_times
+        ]))
 
         G = jnp.asarray(problem.G)
-
 
         def inequality(z):
 
@@ -499,78 +510,63 @@ class SQPSolver:
 
             X_burn = X[:-1] + U @ G.T
 
-            X_samples = jnp.einsum("sij,kj->ksi", A_samples, X_burn)
+            X_samples = jnp.einsum(
+                "sij,kj->ksi", A_samples, X_burn
+            )
 
             X_dense = jnp.concatenate([
-                X_samples.reshape(-1, X.shape[1]),
+                X_samples.reshape(-1, 4),
                 X[-1:]
             ], axis=0)
 
-            positions = X_dense[:, :2]
-
             constraints = []
 
-            for center, radius in zip(problem.obstacle_centers, problem.obstacle_radii):
+            for obstacle in problem.obstacles:
 
-                center = jnp.asarray(center)
+                center = jnp.asarray(obstacle.center)
 
-                distance_squared = jnp.sum((X_dense[:, :2] - center)**2, axis=1)
+                clearance = 0.1
 
-                effective_radius = radius + problem.safety_margin
+                axes = jnp.asarray(obstacle.axes) + clearance
 
-                g = 1.0 - distance_squared / (effective_radius**2)
+                normalized_position = ((X_dense[:, :2] - center) / axes)
 
-                constraints.append(g)
+                distance_squared = jnp.sum(normalized_position**2, axis=1)
 
-            for i in range(2):
+                constraints.append(1.0 - distance_squared)
 
-                buffer = 0.05
+            if np.isfinite(problem.u_max):
 
-                lower = problem.position_min[i] + buffer
-                upper = problem.position_max[i] - buffer
+                constraints.append(jnp.sum(U**2, axis=1) / problem.u_max**2 - 1.0)
 
-                if np.isfinite(lower) and np.isfinite(upper):
-                    scale = max(upper - lower, 1.0)
-                else:
-                    scale = 1.0
+            if np.isfinite(problem.v_max):
 
-                if np.isfinite(lower):
-                    g_lower = (lower - positions[:, i]) / scale
-                    constraints.append(g_lower)
+                velocity_before = X[:, 2:4]
+                velocity_after = X[:-1, 2:4] + U
 
-                if np.isfinite(upper):
-                    g_upper = (positions[:, i] - upper) / scale
-                    constraints.append(g_upper)
+                constraints.append(jnp.sum(velocity_before**2, axis=1) / problem.v_max**2 - 1.0)
 
-            if len(constraints) == 0:
-                return jnp.zeros(0)
+                constraints.append(jnp.sum(velocity_after**2, axis=1) / problem.v_max**2 - 1.0)
+
+            if np.isfinite(problem.max_range):
+
+                relative_position = X[:, :2] - goal[:2]
+
+                constraints.append(jnp.sum(relative_position**2, axis=1) / problem.max_range**2 - 1.0)
+
+            position_error = X[-1, :2] - goal[:2]
+
+            constraints.append(jnp.atleast_1d(jnp.sum(position_error**2) / problem.epsilon_p**2 - 1.0))
+
+            velocity_error = X[-1, 2:4] - goal[2:4]
+
+            constraints.append(jnp.atleast_1d(jnp.sum(velocity_error**2) / problem.epsilon_v**2 - 1.0))
 
             return jnp.concatenate(constraints)
         
-        position_scale = max(
-            np.linalg.norm(problem.goal[:2] - problem.x0[:2]),
-            1.0
-        )
-
-        velocity_scale = max(
-            position_scale / (N * problem.dt),
-            1e-3
-        )
-
-        state_scale = jnp.array([
-            position_scale,
-            position_scale,
-            velocity_scale,
-            velocity_scale
-        ])
-
         def equality(z):
 
-            U = z.reshape(N, nu)
-
-            X = self.rollout(problem, U)
-
-            return (X[-1] - goal) / state_scale
+            return jnp.zeros(0)
 
         lb = np.full(N * nu, -np.inf)
         ub = np.full(N * nu, np.inf)
@@ -594,6 +590,9 @@ class SQPSolver:
         result['smoothed_cost'] = result['cost']
         result['cost'] = float(problem.cost(U_opt))
 
-        result['terminal_error'] = np.linalg.norm(X_opt[-1] - problem.goal)
+        result['metrics'] = problem.metrics(U_opt)
+
+        result['position_error'] = result['metrics']['position_error']
+        result['velocity_error'] = result['metrics']['velocity_error']
 
         return result
