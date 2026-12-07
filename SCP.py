@@ -32,6 +32,7 @@ import numpy as np
 import cvxpy as cp
 
 from Problem import Result
+from scipy.linalg import expm
 
 
 # An impulse changes velocity, but not position.
@@ -41,6 +42,17 @@ G[2:4, :] = np.eye(2)
 #Parameters to tune
 trust_radius_factor = 0.5 #for trust_radius decreasing factor 
 #Edit tolerance value too
+
+def intermediate_matrices(problem):
+    """Calculate CWH transition matrices between timesteps."""
+
+    # Four additional samples per 15-second interval
+    sample_times = np.linspace(
+        0.0, problem.dt, 5, endpoint=False
+    )[1:]
+
+    # State transition matrix at each sampled time
+    return [expm(problem.Ac * t) for t in sample_times]
 
 def rollout(problem, controls):
     """
@@ -155,13 +167,39 @@ def evaluate_trajectory(problem, controls, penalty):
             total_violation += violation #updates total_violation
             max_violation = max(max_violation, violation) #stores max violation
 
+
+    # Check obstacle violations between timesteps
+    A_intermediate = intermediate_matrices(problem)
+    for obstacle in problem.obstacles:
+        for k in range(problem.N):
+
+            # Apply impulse at the beginning of the interval
+            state_after_burn = X[k] + G @ controls[k]
+
+            for A_tau in A_intermediate:
+                # Propagate to intermediate position
+                position = (A_tau @ state_after_burn)[:2]
+
+                # Calculate normalized elliptical distance
+                relative_position = position - obstacle.center
+                distance = np.linalg.norm(
+                    relative_position / obstacle.axes
+                )
+
+                # Calculate original obstacle violation
+                violation = max(0.0, 1.0 - distance)
+
+                total_violation += violation
+                max_violation = max(max_violation, violation)
+
+
     # Accept/Reject SCP steps: J_merit = J_fuel + rho*V_total
     merit = fuel_cost + (penalty * total_violation)
 
     return merit, max_violation
 
 
-def build_subproblem(problem, X_ref, trust_radius, penalty):
+def build_subproblem(problem, X_ref, U_ref, trust_radius, penalty):
     """
     Build one convex approximation of the trajectory problem.
     It does three important things:
@@ -249,8 +287,60 @@ def build_subproblem(problem, X_ref, trust_radius, penalty):
                 distance_linearized = distance + grad @ (new_position - reference_position)
                 constraints.append(distance_linearized + slack[j, k] >= 1.0)
 
-        # Penalize obstacle violations
-        obstacle_cost = penalty * cp.sum(slack)
+        # Linearize obstacle constraints between timesteps
+        A_intermediate = intermediate_matrices(problem)
+        num_samples = len(A_intermediate)
+
+        # Slack for intermediate obstacle constraints
+        slack_between = cp.Variable(
+            (num_obstacles, N * num_samples),
+            nonneg=True
+        )
+
+        for j, obstacle in enumerate(problem.obstacles):
+            for k in range(N):
+
+                # Reference spacecraft state after applying impulse
+                ref_burn_state = X_ref[k] + G @ U_ref[k]
+
+                # New spacecraft state being optimized
+                new_burn_state = X[k] + G @ U[k]
+
+                for s, A_tau in enumerate(A_intermediate):
+
+                    # Reference position at intermediate time
+                    ref_position = (A_tau @ ref_burn_state)[:2]
+
+                    # Optimized position at intermediate time
+                    new_position = (A_tau @ new_burn_state)[:2]
+
+                    # Calculate normalized distance from obstacle
+                    direction = ref_position - obstacle.center
+                    distance = np.linalg.norm(
+                        direction / obstacle.axes
+                    )
+
+                    # Gradient of elliptical distance function
+                    if distance > 1e-9:
+                        grad = direction / (
+                            obstacle.axes**2 * distance
+                        )
+                    else:
+                        grad = np.array([
+                            1.0 / obstacle.axes[0],
+                            0.0
+                        ])
+
+                    # First-order Taylor linearization
+                    distance_linearized = distance + grad @ (new_position - ref_position)
+
+                    # Add intermediate obstacle constraint
+                    index = k * num_samples + s
+
+                    constraints.append( distance_linearized + slack_between[j, index] >= 1.0 )
+
+        # Penalize both node and intermediate obstacle violations
+        obstacle_cost = penalty * (cp.sum(slack) + cp.sum(slack_between))
 
         cost += obstacle_cost
         
@@ -286,8 +376,8 @@ def solve(
     for iteration in range(max_iterations):
         iterations += 1
 
-        # Step 2. Build a convex problem around the current trajectory
-        optimization, X, U = build_subproblem(problem, X_ref, trust_radius, penalty)
+        # Step 2. Build a convex problem using reference states and controls
+        optimization, X, U = build_subproblem(problem, X_ref, U_ref, trust_radius, penalty)
 
         # Step 3: Solve using Clarabel, edge cases if solver fails
         try:

@@ -554,10 +554,12 @@ class SQPSolver:
 
                 constraints.append(jnp.sum(relative_position**2, axis=1) / problem.max_range**2 - 1.0)
 
+            # Use a 1 mm numerical margin to help satisfy the original 3 m limit
+            position_limit = problem.epsilon_p - 1e-3
+
             position_error = X[-1, :2] - goal[:2]
-
-            constraints.append(jnp.atleast_1d(jnp.sum(position_error**2) / problem.epsilon_p**2 - 1.0))
-
+            constraints.append(jnp.atleast_1d(jnp.sum(position_error**2) / position_limit**2 - 1.0))
+            
             velocity_error = X[-1, 2:4] - goal[2:4]
 
             constraints.append(jnp.atleast_1d(jnp.sum(velocity_error**2) / problem.epsilon_v**2 - 1.0))
