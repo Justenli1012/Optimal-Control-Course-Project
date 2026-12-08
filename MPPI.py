@@ -42,7 +42,7 @@ class MPPI:
 
         return X
 
-    def MPPI_Cost(self,X,U,fuel_weight = 2000, obstacle_weight=10000.0,terminal_weight=10.0):
+    def MPPI_Cost(self,X,U,fuel_weight = 200, obstacle_weight=10000.0,terminal_weight=300.0):
 
         problem = self.problem
         fuel_cost = problem.cost(U)
@@ -54,9 +54,9 @@ class MPPI:
         obstacle_cost = (total_violation+ 10.0 * max_violation)
         position_error = np.linalg.norm(X[-1,:2] - problem.goal[:2])
         velocity_error = np.linalg.norm(X[-1,2:] - problem.goal[2:])
-        position_violation = max(0.0,position_error - problem.epsilon_p)
-        velocity_violation = max(0.0,velocity_error - problem.epsilon_v)
-        terminal_cost = (position_violation**2+ 10.0*velocity_violation**2)
+        # position_violation = max(0.0,position_error - problem.epsilon_p)
+        # velocity_violation = max(0.0,velocity_error - problem.epsilon_v)
+        terminal_cost = ((position_error / problem.epsilon_p) ** 2+ (velocity_error / problem.epsilon_v) ** 2)
 
         return (fuel_weight*fuel_cost + running_cost + obstacle_weight*obstacle_cost + terminal_weight*terminal_cost)
 
@@ -134,8 +134,8 @@ class MPPI:
             # Update controls and enforce maximum impulse magnitude
             U += self.alpha * weighted_noise
             U = self.clip_impulses(U, u_max)
-            # X_nominal = problem.rollout(U)
-            # nominal_cost = self.MPPI_Cost(X_nominal, U)
+            X_nominal = problem.rollout(U)
+            nominal_cost = self.MPPI_Cost(X_nominal, U)
 
             
             metrics = problem.metrics(U)          
@@ -157,7 +157,7 @@ class MPPI:
                 and metrics["max_range"] <= problem.max_range + 1e-6
             )
             if feasible:
-                print(f"Feasible at iter {iteration}, "f"fuel={metrics['fuel_cost']:.3f}")
+                # print(f"Feasible at iter {iteration}, "f"fuel={metrics['fuel_cost']:.3f}")
                 break
 
         runtime = (
@@ -190,7 +190,7 @@ class MPPI:
 
         final_error = np.linalg.norm(X_final[-1] - problem.goal)
 
-        print("Final error:", final_error)
+        # print("Final error:", final_error)
         return Result(
             name="MPPI",
             X=X_final,
